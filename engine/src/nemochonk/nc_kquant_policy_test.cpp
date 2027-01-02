@@ -8,6 +8,9 @@ using strata::nemochonk::nc_gfx90a_q5k_r2_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q5k_r3_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q6k_r1_wpb2_policy;
 using strata::nemochonk::nc_gfx90a_q8_r1_wpb6_policy;
+using strata::nemochonk::nc_cuda_graph_policy;
+using strata::nemochonk::nc_cuda_graph_user_override_policy;
+using strata::nemochonk::nc_gfx90a_cuda_graph_device_policy;
 using strata::nemochonk::nc_gfx90a_cuda_graph_default_policy;
 using strata::nemochonk::nc_gfx90a_wide_rmsnorm_b1024_policy;
 using strata::nemochonk::nc_is_gfx90a_arch;
@@ -17,6 +20,24 @@ namespace {
 bool check(bool condition, const char* message) {
     if (!condition) std::printf("[FAIL] %s\n", message);
     return condition;
+}
+
+struct DeviceProbeFixture {
+    const bool* query_ok;
+    const bool* is_gfx90a;
+    std::size_t count;
+    std::size_t calls = 0;
+    int queried_devices[4]{};
+};
+
+bool probe_device(int device, bool* is_gfx90a, void* opaque) {
+    auto& fixture = *static_cast<DeviceProbeFixture*>(opaque);
+    if (fixture.calls >= fixture.count) return false;
+    const std::size_t i = fixture.calls;
+    fixture.queried_devices[fixture.calls++] = device;
+    if (!fixture.query_ok[i]) return false;
+    *is_gfx90a = fixture.is_gfx90a[i];
+    return true;
 }
 
 }  // namespace
@@ -103,6 +124,117 @@ int main() {
                 "other architectures retain the existing graph default");
     ok &= check(!nc_gfx90a_cuda_graph_default_policy(nullptr),
                 "unknown architecture retains the existing graph default");
+
+    const char* homogeneous_gfx90a[] = {"gfx90a", "gfx90a:sramecc+:xnack-"};
+    const char* homogeneous_other[] = {"gfx942", "gfx942"};
+    const char* heterogeneous[] = {"gfx90a", "gfx942"};
+    const char* missing_arch[] = {"gfx90a", nullptr};
+    const char* malformed_arch[] = {"gfx90a", "gfx90a:xnack"};
+    ok &= check(nc_gfx90a_cuda_graph_default_policy(homogeneous_gfx90a, 2),
+                "all selected gfx90a devices default decode segment graphs on");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(homogeneous_other, 2),
+                "homogeneous non-gfx90a devices retain the existing graph default");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(heterogeneous, 2),
+                "heterogeneous architectures fail closed instead of trusting gpu_ids.front()");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(missing_arch, 2),
+                "a missing selected-device architecture fails closed");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(malformed_arch, 2),
+                "a malformed selected-device architecture fails closed");
+    ok &= check(!nc_gfx90a_cuda_graph_default_policy(nullptr, 0),
+                "an absent selected-device architecture list fails closed");
+
+    const int devices[] = {3, 7};
+    const bool both_queries_ok[] = {true, true};
+    const bool both_gfx90a[] = {true, true};
+    DeviceProbeFixture homogeneous_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(nc_gfx90a_cuda_graph_device_policy(devices, 2, probe_device, &homogeneous_fixture),
+                "all successfully queried gfx90a devices enable the auto-policy");
+    ok &= check(homogeneous_fixture.calls == 2,
+                "the auto-policy queries every selected device");
+
+    const bool second_query_fails[] = {true, false};
+    DeviceProbeFixture partial_failure_fixture{second_query_fails, both_gfx90a, 2};
+    ok &= check(!nc_gfx90a_cuda_graph_device_policy(devices, 2, probe_device, &partial_failure_fixture),
+                "a property query failure after partial success fails closed");
+    ok &= check(partial_failure_fixture.calls == 2,
+                "the partial property-query failure is exercised deterministically");
+
+    const bool first_query_fails[] = {false, true};
+    DeviceProbeFixture first_failure_fixture{first_query_fails, both_gfx90a, 2};
+    ok &= check(!nc_gfx90a_cuda_graph_device_policy(devices, 2, probe_device, &first_failure_fixture),
+                "a property query failure on the first selected device fails closed");
+    ok &= check(first_failure_fixture.calls == 1,
+                "a first property-query failure stops before later devices");
+
+    const bool second_not_gfx90a[] = {true, false};
+    DeviceProbeFixture mixed_device_fixture{both_queries_ok, second_not_gfx90a, 2};
+    ok &= check(!nc_gfx90a_cuda_graph_device_policy(devices, 2, probe_device, &mixed_device_fixture),
+                "a successfully queried non-gfx90a selected device fails closed");
+    ok &= check(mixed_device_fixture.calls == 2,
+                "the mixed-device auto-policy checks the non-gfx90a selection");
+
+    DeviceProbeFixture empty_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(!nc_gfx90a_cuda_graph_device_policy(nullptr, 0, probe_device, &empty_fixture),
+                "an empty GPU selection does not enable the auto-policy");
+    ok &= check(empty_fixture.calls == 0,
+                "an empty GPU selection does not query an implicit device zero");
+    ok &= check(!nc_gfx90a_cuda_graph_device_policy(devices, 2, nullptr, &empty_fixture),
+                "a missing property probe fails closed");
+    ok &= check(empty_fixture.calls == 0,
+                "a missing property probe does not query selected devices");
+
+    ok &= check(nc_cuda_graph_user_override_policy(1, "0") == 1,
+                "explicit --cuda-graph on takes precedence over the environment");
+    ok &= check(nc_cuda_graph_user_override_policy(0, "1") == 0,
+                "explicit --cuda-graph off takes precedence over the environment");
+    ok &= check(nc_cuda_graph_user_override_policy(-1, "1") == 1,
+                "the environment enables graphs when the option is absent");
+    ok &= check(nc_cuda_graph_user_override_policy(-1, "0") == 0,
+                "the environment disables graphs when the option is absent");
+    ok &= check(nc_cuda_graph_user_override_policy(-1, "") == 0,
+                "an empty environment value disables graphs");
+    ok &= check(nc_cuda_graph_user_override_policy(-1, "not-a-number") == 0,
+                "a malformed environment value disables graphs");
+    ok &= check(nc_cuda_graph_user_override_policy(-1, nullptr) == -1,
+                "absent user overrides defer to architecture auto-policy");
+
+    DeviceProbeFixture cli_on_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(nc_cuda_graph_policy(nc_cuda_graph_user_override_policy(1, "0"),
+                                     devices, 2, probe_device, &cli_on_fixture),
+                "explicit CLI on wins without probing selected devices");
+    ok &= check(cli_on_fixture.calls == 0,
+                "explicit CLI on bypasses architecture probes");
+
+    DeviceProbeFixture cli_off_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(!nc_cuda_graph_policy(nc_cuda_graph_user_override_policy(0, "1"),
+                                      devices, 2, probe_device, &cli_off_fixture),
+                "explicit CLI off wins without probing selected devices");
+    ok &= check(cli_off_fixture.calls == 0,
+                "explicit CLI off bypasses architecture probes");
+
+    DeviceProbeFixture env_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(!nc_cuda_graph_policy(nc_cuda_graph_user_override_policy(-1, "not-a-number"),
+                                      devices, 2, probe_device, &env_fixture),
+                "an environment override resolves before architecture policy");
+    ok &= check(env_fixture.calls == 0,
+                "an environment override bypasses architecture probes");
+
+    DeviceProbeFixture invalid_resolution_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(!nc_cuda_graph_policy(-2, devices, 2, probe_device, &invalid_resolution_fixture),
+                "only the resolver's exact -1 sentinel enters architecture auto-policy");
+    ok &= check(invalid_resolution_fixture.calls == 0,
+                "an invalid negative resolution bypasses architecture probes");
+
+    DeviceProbeFixture auto_fixture{both_queries_ok, both_gfx90a, 2};
+    ok &= check(nc_cuda_graph_policy(nc_cuda_graph_user_override_policy(-1, nullptr),
+                                     devices, 2, probe_device, &auto_fixture),
+                "absent CLI and environment overrides use selected-device auto-policy");
+    ok &= check(auto_fixture.calls == 2 && auto_fixture.queried_devices[0] == 3 &&
+                    auto_fixture.queried_devices[1] == 7,
+                "auto-policy probes exactly the selected device identifiers");
+    ok &= check(!nc_cuda_graph_policy(nc_cuda_graph_user_override_policy(-1, nullptr),
+                                      devices, 2, nullptr, nullptr),
+                "an unsupported backend leaves absent overrides disabled");
 
     std::printf("gfx90a K-quant GEMV policy: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

@@ -3192,26 +3192,30 @@ NcHostLink nc_probe_host_link(int dev) {
     return r;
 }
 
+#if defined(STRATA_USE_HIP)
+static bool nc_probe_gfx90a_device(int device, bool* is_gfx90a, void*) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    *is_gfx90a = nc_is_gfx90a_arch(prop.gcnArchName);
+    return true;
+}
+#endif
+
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     opts_ = opts;
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
-        if (opts.cuda_graph >= 0) {
-            impl_->seg_graphs_on = opts.cuda_graph != 0;
-        } else if (eg != nullptr) {
-            impl_->seg_graphs_on = std::atoi(eg) != 0;
-        } else {
-            impl_->seg_graphs_on = false;
+        const int user_override = nc_cuda_graph_user_override_policy(opts.cuda_graph, eg);
 #if defined(STRATA_USE_HIP)
-            const int dev = opts.gpu_ids.empty() ? 0 : opts.gpu_ids.front();
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
-                impl_->seg_graphs_on = nc_gfx90a_cuda_graph_default_policy(prop.gcnArchName);
-            else
-                (void)cudaGetLastError();
+        impl_->seg_graphs_on = nc_cuda_graph_policy(
+            user_override, opts.gpu_ids.data(), opts.gpu_ids.size(), nc_probe_gfx90a_device, nullptr);
+#else
+        impl_->seg_graphs_on = user_override > 0;
 #endif
-        }
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
         if (impl_->seg_graphs_on) {
             std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");

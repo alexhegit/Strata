@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::nemochonk {
@@ -66,6 +67,41 @@ inline bool nc_gfx90a_wide_rmsnorm_b1024_policy(const char* arch, int T, int H, 
 
 inline bool nc_gfx90a_cuda_graph_default_policy(const char* arch) {
     return nc_is_gfx90a_arch(arch);
+}
+
+inline bool nc_gfx90a_cuda_graph_default_policy(const char* const* arches, std::size_t count) {
+    if (arches == nullptr || count == 0) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!nc_is_gfx90a_arch(arches[i])) return false;
+    }
+    return true;
+}
+
+using NcCudaGraphDeviceProbe = bool (*)(int device, bool* is_gfx90a, void* context);
+
+inline bool nc_gfx90a_cuda_graph_device_policy(const int* device_ids, std::size_t count,
+                                                NcCudaGraphDeviceProbe probe, void* context) {
+    if (device_ids == nullptr || count == 0 || probe == nullptr) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        bool is_gfx90a = false;
+        if (!probe(device_ids[i], &is_gfx90a, context) || !is_gfx90a) return false;
+    }
+    return true;
+}
+
+// Returns -1 when architecture auto-policy should decide. Explicit options take precedence over the environment.
+inline int nc_cuda_graph_user_override_policy(int option, const char* env) {
+    if (option >= 0) return option != 0 ? 1 : 0;
+    if (env != nullptr) return std::atoi(env) != 0 ? 1 : 0;
+    return -1;
+}
+
+// user_override must come from nc_cuda_graph_user_override_policy. Only -1 consults device auto-policy.
+inline bool nc_cuda_graph_policy(int user_override, const int* device_ids, std::size_t count,
+                                 NcCudaGraphDeviceProbe probe, void* context) {
+    if (user_override >= 0) return user_override != 0;
+    if (user_override != -1) return false;
+    return nc_gfx90a_cuda_graph_device_policy(device_ids, count, probe, context);
 }
 
 }  // namespace strata::nemochonk
